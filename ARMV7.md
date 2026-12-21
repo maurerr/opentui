@@ -39,8 +39,8 @@ NEON is disabled with `-neon` in the CPU string: with NEON on, libwebp's dispatc
 
 - `armv7 sync` (nightly): disables upstream's workflows in this fork, mirrors upstream `main` and its tags, and
   rebases `armv7` onto it. If the patches stop applying, it opens an issue and fails.
-- `armv7 release` (after each sync, or by hand with a tag): builds upstream's latest release with the patches and
-  publishes `<tag>-armv7` if it does not exist yet.
+- `armv7 release` (hourly tag poll, after each sync, or by hand with a tag): checks upstream's stable semver tags,
+  builds the newest one with the patches if `<tag>-armv7` does not exist, then publishes that release.
 
 The sync needs a `SYNC_TOKEN` secret: a token with Contents and Workflows write access to this fork, because the
 mirrored commits change workflow files, which the default `GITHUB_TOKEN` may not push.
