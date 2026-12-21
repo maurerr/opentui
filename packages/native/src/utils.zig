@@ -1,4 +1,5 @@
 const std = @import("std");
+const atomic64 = @import("atomic64.zig");
 
 /// `items` repeated `count` times, as `items ** count` gave before Zig 0.17
 /// removed array multiplication. The result is comptime-known.
@@ -88,7 +89,7 @@ test "base64Encode matches the standard encoder at every length" {
     }
 }
 
-var paint_clock = std.atomic.Value(u64).init(0);
+var paint_clock = atomic64.Value(u64).init(0);
 
 /// A paint epoch that no resource, node, or style in the process has held: retained
 /// paint compares epochs, so a new or replaced input never matches an old one.
