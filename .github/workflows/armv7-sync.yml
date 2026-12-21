@@ -159,6 +159,7 @@ jobs:
         if: env.BUILD_RELEASE == 'true'
         env:
           ZIP: ${{ steps.package.outputs.zip }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           set -euo pipefail
           release="$TAG-armv7"
