@@ -5372,7 +5372,9 @@ fn nullablePointer(comptime T: type) ?std.lang.Type.Pointer {
 // export_symbols. These checks tie the header to Zig declarations that it does not define.
 comptime {
     @setEvalBranchQuota(10_000);
-    if (@sizeOf(usize) != 8) @compileError("The OpenTUI C ABI requires a 64-bit target");
+    // armv7 (AAPCS) aligns 64-bit fields to 8 like the 64-bit targets, and no record or prototype uses a pointer-sized
+    // type, so the layouts match; the record checks below still verify them.
+    if (@sizeOf(usize) != 8 and !builtin.cpu.arch.isArm()) @compileError("The OpenTUI C ABI requires a 64-bit target");
     const MousePointerStyle = @import("terminal.zig").MousePointerStyle;
     for (std.meta.tags(MousePointerStyle)) |style| {
         var name: [@tagName(style).len]u8 = undefined;
