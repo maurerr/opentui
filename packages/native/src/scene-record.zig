@@ -153,7 +153,7 @@ fn command(operation: u32) !Command {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(usize) >= 8); // commandSize adds up to four u32 lengths.
+    // commandSize adds up to four u32 lengths in u64, so it cannot overflow on 32-bit targets either.
     // Each OT_SCENE_RECORD_<NAME> type has an equal Command tag, and each tag has a type.
     @setEvalBranchQuota(200_000);
     var count = 0;
@@ -169,40 +169,40 @@ comptime {
 }
 
 /// Unpadded byte count of a command record, after checking its fixed fields.
-fn commandSize(operation: Command, body: []const u8) !usize {
+fn commandSize(operation: Command, body: []const u8) !u64 {
     switch (operation) {
         .draw => {
             const value = try fixed(c.ot_scene_record_draw, body);
             const draw = try fixed(c.ot_buffer_draw_header, body[@sizeOf(c.ot_scene_record_draw)..]);
             if (value.text_length > c.OT_BUFFER_TEXT_BYTES_MAX or value.bottom_length > c.OT_BUFFER_TEXT_BYTES_MAX or
                 (draw.operation != c.OT_BUFFER_DRAW_COMPOSE and !zeroHandle(value.source))) return error.InvalidOptions;
-            return @sizeOf(c.ot_scene_record_draw) + @as(usize, draw.struct_size) + value.text_length + value.bottom_length;
+            return @sizeOf(c.ot_scene_record_draw) + @as(u64, draw.struct_size) + value.text_length + value.bottom_length;
         },
         .stack => return @sizeOf(c.ot_scene_record_stack),
         .grid => {
             const value = try fixed(c.ot_scene_record_grid, body);
-            return @sizeOf(c.ot_scene_record_grid) + (@as(usize, value.column_count) + value.row_count) * @sizeOf(i32);
+            return @sizeOf(c.ot_scene_record_grid) + (@as(u64, value.column_count) + value.row_count) * @sizeOf(i32);
         },
         .@"packed" => {
             const value = try fixed(c.ot_scene_record_packed, body);
             if (value.reserved != 0) return error.InvalidOptions;
-            return @sizeOf(c.ot_scene_record_packed) + @as(usize, value.byte_count);
+            return @sizeOf(c.ot_scene_record_packed) + @as(u64, value.byte_count);
         },
         .supersample => {
             const value = try fixed(c.ot_scene_record_supersample, body);
             if (value.reserved != 0) return error.InvalidOptions;
-            return @sizeOf(c.ot_scene_record_supersample) + @as(usize, value.byte_count);
+            return @sizeOf(c.ot_scene_record_supersample) + @as(u64, value.byte_count);
         },
         .grayscale => {
             const value = try fixed(c.ot_scene_record_grayscale, body);
             const flags = c.OT_SCENE_RECORD_GRAYSCALE_FOREGROUND | c.OT_SCENE_RECORD_GRAYSCALE_BACKGROUND | c.OT_SCENE_RECORD_GRAYSCALE_SUPERSAMPLED;
             if (value.flags & ~@as(u32, flags) != 0) return error.InvalidOptions;
-            return @sizeOf(c.ot_scene_record_grayscale) + @as(usize, value.sample_count) * @sizeOf(f32);
+            return @sizeOf(c.ot_scene_record_grayscale) + @as(u64, value.sample_count) * @sizeOf(f32);
         },
         .color_matrix => {
             const value = try fixed(c.ot_scene_record_color_matrix, body);
             if (value.has_mask > 1 or (value.has_mask == 0 and value.mask_count != 0)) return error.InvalidOptions;
-            return @sizeOf(c.ot_scene_record_color_matrix) + @as(usize, value.mask_count) * @sizeOf(f32);
+            return @sizeOf(c.ot_scene_record_color_matrix) + @as(u64, value.mask_count) * @sizeOf(f32);
         },
         .text_view, .editor_view, .scene_body => return @sizeOf(c.ot_scene_record_view),
         .image => return @sizeOf(c.ot_scene_record_image),
@@ -210,7 +210,7 @@ fn commandSize(operation: Command, body: []const u8) !usize {
         .cells => {
             const value = try fixed(c.ot_scene_record_cells, body);
             if (value.width == 0) return error.InvalidOptions;
-            return @sizeOf(c.ot_scene_record_cells) + @as(usize, value.count) * @sizeOf(c.ot_scene_cell);
+            return @sizeOf(c.ot_scene_record_cells) + @as(u64, value.count) * @sizeOf(c.ot_scene_cell);
         },
     }
 }
@@ -241,7 +241,7 @@ pub fn index(bytes: []const u8, slots: []const PaintSlot, segments: []Segments) 
             current.?.* = .{ .start = @intCast(offset + size), .end = @intCast(offset + size) };
         } else {
             const segment = current orelse return error.InvalidOptions;
-            if (std.mem.alignForward(usize, try commandSize(try command(header.operation), body), 8) != size) return error.InvalidOptions;
+            if (std.mem.alignForward(u64, try commandSize(try command(header.operation), body), 8) != size) return error.InvalidOptions;
             segment.end = @intCast(offset + size);
         }
         offset += size;

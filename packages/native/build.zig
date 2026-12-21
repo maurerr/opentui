@@ -360,6 +360,9 @@ fn addMacOSSystemLibraries(b: *std.Build, module: *std.Build.Module, sdk_path: [
     module.linkFramework("AudioToolbox", .{});
 }
 
+// Set by -Dlibrary-cpu: the CPU of the -Dlibrary-target build, as zig's -mcpu takes it.
+var library_cpu: ?[]const u8 = null;
+
 // Set by -Drequire-video. Release builds pass it so a missing FFmpeg prefix fails instead of shipping without video.
 var require_video = false;
 var video_enabled = true;
@@ -482,7 +485,8 @@ fn addYogaDependencies(b: *std.Build, module: *std.Build.Module, test_allocator:
 
 fn ghosttyVtAvailable(target: std.Build.ResolvedTarget) bool {
     switch (target.result.cpu.arch) {
-        .x86_64, .aarch64 => {},
+        // armv7 added for the armv7-musl port; ghostty-vt itself is arch-generic Zig.
+        .x86_64, .aarch64, .arm => {},
         else => return false,
     }
     return switch (target.result.os.tag) {
@@ -621,6 +625,7 @@ pub fn build(b: *std.Build) void {
     const test_optimize = b.option(std.lang.Optimize, "test-optimize", "Optimize mode for native tests") orelse .debug;
     const debug_use_llvm = b.option(bool, "debug-llvm", "Use LLVM backend for debug/test artifacts");
     const target_option = b.option([]const u8, "library-target", "Build static/shared libraries for a specific target (e.g., 'x86_64-linux-gnu.2.17').");
+    library_cpu = b.option([]const u8, "library-cpu", "CPU model and features for -Dlibrary-target (e.g., 'generic+v7a+vfp3d16+thumb2-neon-d32')");
     const build_all = b.option(bool, "all", "Build for all supported targets") orelse false;
     const gpa_safe_stats = b.option(bool, "gpa-safe-stats", "Enable GPA safety checks for trustworthy allocator stats") orelse false;
     require_video = b.option(bool, "require-video", "Fail when a target's FFmpeg prefix is missing instead of building without video") orelse false;
@@ -936,7 +941,7 @@ fn buildTarget(
     build_options: *std.Build.Step.Options,
     macos_sdk_path: ?[]const u8,
 ) !void {
-    const target_query = try std.Target.Query.parse(.{ .arch_os_abi = zig_target });
+    const target_query = try std.Target.Query.parse(.{ .arch_os_abi = zig_target, .cpu_features = library_cpu });
     const target = b.resolveTargetQuery(target_query);
 
     if (target.result.os.tag == .macos and macos_sdk_path == null) {
@@ -949,7 +954,9 @@ fn buildTarget(
     const build_step = b.step(build_step_name, try std.fmt.allocPrint(b.allocator, "Build for {s}", .{description}));
     for (createLibraries(b, target, optimize, build_options, macos_sdk_path)) |lib| {
         const windows = target.result.os.tag == .windows;
-        if (lib.isStaticLibrary() and (windows or target.result.os.tag == .linux)) {
+        // bundle-libcxx reads ELF64 only; 32-bit Linux archives install plain and the final link supplies libc++.
+        const bundles = windows or (target.result.os.tag == .linux and target.result.ptrBitWidth() == 64);
+        if (lib.isStaticLibrary() and bundles) {
             // Linux has no system libc++ to count on, so the archive carries Zig's. MSVC has none of MinGW's
             // runtime, so the Windows archive carries what of it MSVC lacks. The shared library installs the header.
             const run = b.addRunArtifact(bundleTool(b, windows));
