@@ -179,7 +179,8 @@ const Client = struct {
     fn readInput(client: *Client) Error!void {
         const missing = if (packetLength(client.input.items)) |length| length -| client.input.items.len else 0;
         if (missing > PACKET_SIZE_MAX) return error.OutOfMemory;
-        try client.input.ensureUnusedCapacity(allocator, @max(READ_CHUNK_SIZE, missing));
+        // `missing` is bounded by PACKET_SIZE_MAX above, so it fits in usize on 32-bit targets.
+        try client.input.ensureUnusedCapacity(allocator, @intCast(@max(READ_CHUNK_SIZE, missing)));
         const count = std.posix.read(client.fd, client.input.unusedCapacitySlice()) catch |err| switch (err) {
             error.WouldBlock => return,
             else => return error.ConnectionFailed,
