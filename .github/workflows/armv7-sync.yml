@@ -162,11 +162,12 @@ jobs:
         run: |
           set -euo pipefail
           release="$TAG-armv7"
-          gh release delete "$release" --yes --cleanup-tag 2>/dev/null || true
+          gh release delete "$release" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           commit=$(git -C "$TAG_SRC" rev-parse HEAD)
           git tag -f "$release" "$commit"
           git push -f origin "refs/tags/$release"
           gh release create "$release" "$ZIP" "$ZIP.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$commit" \
             --title "OpenTUI $TAG for armv7" \
-            --notes "OpenTUI native library $TAG built for \\`arm-linux-musleabihf\\` (ARMv7-A, VFPv3-D16, no NEON) with the patches on \\`$PATCH_BRANCH\\`. Contains \\`opentui.h\\`, \\`libopentui.a\\` and \\`libopentui.so\\`. Not an official release."
+            --notes "OpenTUI native library $TAG built for arm-linux-musleabihf (ARMv7-A, VFPv3-D16, no NEON) with patches from branch $PATCH_BRANCH. Contains opentui.h, libopentui.a and libopentui.so. Not an official release."
