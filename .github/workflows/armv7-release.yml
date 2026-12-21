@@ -1,0 +1,136 @@
+# Builds OpenTUI's native library for armv7 (32-bit ARM hard-float, musl) from upstream's latest release tag with
+# this fork's patches, and publishes it as the release <tag>-armv7. Runs after each sync, or by hand for any tag.
+#
+# The library targets the ARMv7-A baseline with VFPv3-D16 and no NEON, so it runs on every armv7 hard-float CPU
+# (Cortex-A7/A8/A9/A15/...). The release refuses an artifact that needs VFPv4 or NEON.
+name: armv7 release
+
+on:
+  workflow_run:
+    workflows: ["armv7 sync"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (default: upstream's latest release)"
+        required: false
+      force:
+        description: "Rebuild even if the release exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: armv7-release
+
+env:
+  UPSTREAM: anomalyco/opentui
+  UPSTREAM_BRANCH: main
+  PATCH_BRANCH: armv7
+  CPU: generic+v7a+vfp3d16+thumb2-neon-d32
+
+jobs:
+  plan:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$(gh release view -R "$UPSTREAM" --json tagName -q .tagName)}"
+          build=true
+          if [ "$FORCE" != "true" ] && gh release view "$tag-armv7" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "Upstream $tag: build=$build"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PATCH_BRANCH }}
+          fetch-depth: 0
+
+      - name: Apply patches to the upstream tag
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH" "+refs/tags/$TAG:refs/tags/$TAG"
+          # The patch commits are the ones on the patch branch that touch the source, not this workflow.
+          patches=$(git rev-list --reverse "upstream/$UPSTREAM_BRANCH..HEAD" -- packages)
+          git checkout --detach "$TAG"
+          git cherry-pick $patches
+
+      - name: Read the Zig version
+        id: zig
+        run: |
+          version=$(sed -n 's/.*minimum_zig_version = "\([^"]*\)".*/\1/p' packages/native/build.zig.zon)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig.outputs.version }}
+
+      - name: Build
+        working-directory: packages/native
+        run: |
+          set -euo pipefail
+          sh scripts/prepare-zig-deps.sh
+          zig build -Doptimize=ReleaseFast -Dlibrary-target=arm-linux-musleabihf -Dlibrary-cpu="$CPU"
+
+      - name: Check the CPU baseline
+        working-directory: packages/native/lib/arm-linux-musleabihf
+        run: |
+          set -euo pipefail
+          readelf -A libopentui.so | grep -E 'Tag_CPU_arch|Tag_FP_arch|Tag_Advanced_SIMD'
+          if readelf -A libopentui.so | grep -qE 'VFPv4|NEON'; then
+            echo "::error::libopentui.so needs VFPv4 or NEON; it would not run on every armv7 CPU"
+            exit 1
+          fi
+
+      - name: Package
+        id: package
+        run: |
+          set -euo pipefail
+          name="opentui-native-$TAG-linux-armv7-musl"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage/licenses"
+          cp packages/native/lib/arm-linux-musleabihf/{opentui.h,libopentui.a,libopentui.so} "$stage/"
+          cp LICENSE "$stage/licenses/LICENSE"
+          cp -r packages/native/THIRD_PARTY_LICENSES/. "$stage/licenses/"
+          (cd "$stage" && zip -qr "$RUNNER_TEMP/$name.zip" .)
+          (cd "$RUNNER_TEMP" && sha256sum "$name.zip" > "$name.zip.sha256")
+          echo "zip=$RUNNER_TEMP/$name.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          set -euo pipefail
+          release="$TAG-armv7"
+          git tag -f "$release"
+          git push -f origin "refs/tags/$release"
+          gh release delete "$release" --yes 2>/dev/null || true
+          gh release create "$release" "$ZIP" "$ZIP.sha256" \
+            --title "OpenTUI $TAG for armv7" \
+            --notes "OpenTUI native library $TAG built for \`arm-linux-musleabihf\` (ARMv7-A, VFPv3-D16, no NEON) with the patches on \`$PATCH_BRANCH\`. Contains \`opentui.h\`, \`libopentui.a\` and \`libopentui.so\`. Not an official release."
