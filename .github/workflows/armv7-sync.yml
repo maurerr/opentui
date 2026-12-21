@@ -1,12 +1,18 @@
-# Nightly: mirror upstream's default branch into this fork and rebase the armv7 patch branch onto it.
-# Needs the SYNC_TOKEN secret (a token with Contents and Workflows write on this fork), because the
-# mirrored and rebased commits change workflow files, which GITHUB_TOKEN may not push.
-name: armv7 sync
+# One nightly job: sync upstream, poll its stable tags, and build/publish the newest missing armv7 release.
+name: armv7 nightly
 
 on:
   schedule:
     - cron: "17 2 * * *"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Specific upstream vX.Y.Z tag (default: newest stable tag)"
+        required: false
+      force:
+        description: "Rebuild even if the armv7 release already exists"
+        type: boolean
+        default: false
 
 permissions:
   actions: write
@@ -14,35 +20,35 @@ permissions:
   issues: write
 
 concurrency:
-  group: armv7-sync
+  group: armv7-nightly
 
 env:
   UPSTREAM: anomalyco/opentui
   UPSTREAM_BRANCH: main
   PATCH_BRANCH: armv7
+  CPU: generic+v7a+vfp3d16+thumb2-neon-d32
+  GH_TOKEN: ${{ github.token }}
+  INPUT_TAG: ${{ inputs.tag }}
+  FORCE: ${{ inputs.force }}
 
 jobs:
-  sync:
+  sync-poll-build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.PATCH_BRANCH }}
+          ref: armv7
           fetch-depth: 0
           token: ${{ secrets.SYNC_TOKEN }}
 
-      - name: Disable upstream workflows
-        # The fork carries upstream's workflows; only the armv7-* ones should run here.
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Disable inherited upstream workflows
         run: |
           gh workflow list -R "$GITHUB_REPOSITORY" --all --json id,path,state \
             -q '.[] | select(.state == "active" and (.path | startswith(".github/workflows/armv7-") | not)) | .id' |
             while read -r id; do gh workflow disable "$id" -R "$GITHUB_REPOSITORY" || true; done
 
-      - name: Rebase patches onto upstream
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Sync upstream and rebase patches
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -50,26 +56,117 @@ jobs:
           git remote add upstream "https://github.com/$UPSTREAM.git"
           git fetch --no-tags upstream "+refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/$UPSTREAM_BRANCH"
           git fetch --no-tags upstream "+refs/tags/*:refs/tags/*"
-
           git push --force origin "refs/remotes/upstream/$UPSTREAM_BRANCH:refs/heads/$UPSTREAM_BRANCH"
           git push origin --tags
-
-          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
-            echo "$PATCH_BRANCH already contains upstream/$UPSTREAM_BRANCH"
-            exit 0
+          if ! git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
+            if ! git rebase "upstream/$UPSTREAM_BRANCH"; then
+              conflicts=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+              git rebase --abort || true
+              title="armv7: patches no longer apply to upstream $UPSTREAM_BRANCH"
+              body=$(printf 'The nightly sync could not rebase `%s` onto `%s/%s` (%s).\n\nConflicting files:\n%s\n\nRun: %s/%s/actions/runs/%s' \
+                "$PATCH_BRANCH" "$UPSTREAM" "$UPSTREAM_BRANCH" "$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")" \
+                "$conflicts" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+              if [ -z "$(gh issue list --state open --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
+                gh issue create --title "$title" --body "$body"
+              fi
+              exit 1
+            fi
+            git push --force-with-lease origin "HEAD:$PATCH_BRANCH"
           fi
 
-          if ! git rebase "upstream/$UPSTREAM_BRANCH"; then
-            conflicts=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
-            git rebase --abort
-            title="armv7: patches no longer apply to upstream $UPSTREAM_BRANCH"
-            body=$(printf 'The nightly sync could not rebase `%s` onto `%s/%s` (%s).\n\nConflicting files:\n%s\n\nRun: %s/%s/actions/runs/%s' \
-              "$PATCH_BRANCH" "$UPSTREAM" "$UPSTREAM_BRANCH" "$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")" \
-              "$conflicts" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
-            if [ -z "$(gh issue list --state open --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
-              gh issue create --title "$title" --body "$body"
-            fi
+      - name: Poll upstream tags
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tags=$(git tag --list 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+            tag=$(printf '%s\n' "$tags" | sort -V | tail -n 1)
+          fi
+          if [ -z "$tag" ]; then
+            echo "No stable upstream tags found"
+            echo "BUILD_RELEASE=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag: $tag"; exit 1; }
+          build=true
+          if [ "${FORCE:-false}" != "true" ] && gh release view "$tag-armv7" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "BUILD_RELEASE=$build" >> "$GITHUB_ENV"
+          echo "Upstream $tag: build=$build"
+
+      - name: Prepare patched tag worktree
+        if: env.BUILD_RELEASE == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tag_src="$RUNNER_TEMP/opentui-src"
+          git worktree add --detach "$tag_src" "$TAG"
+          mapfile -t patches < <(git rev-list --reverse "upstream/$UPSTREAM_BRANCH..$PATCH_BRANCH" -- packages/native)
+          if [ "${#patches[@]}" -gt 0 ]; then
+            git -C "$tag_src" cherry-pick "${patches[@]}"
+          fi
+          echo "TAG_SRC=$tag_src" >> "$GITHUB_ENV"
+
+      - name: Read Zig version
+        if: env.BUILD_RELEASE == 'true'
+        id: zig
+        run: |
+          version=$(sed -n 's/.*minimum_zig_version = "\([^"]*\)".*/\1/p' "$TAG_SRC/packages/native/build.zig.zon")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@v2
+        if: env.BUILD_RELEASE == 'true'
+        with:
+          version: ${{ steps.zig.outputs.version }}
+
+      - name: Build ARMv7 native library
+        if: env.BUILD_RELEASE == 'true'
+        run: |
+          set -euo pipefail
+          cd "$TAG_SRC/packages/native"
+          sh scripts/prepare-zig-deps.sh
+          zig build -Doptimize=ReleaseFast -Dlibrary-target=arm-linux-musleabihf -Dlibrary-cpu="$CPU"
+
+      - name: Check CPU baseline
+        if: env.BUILD_RELEASE == 'true'
+        run: |
+          set -euo pipefail
+          readelf -A "$TAG_SRC/packages/native/lib/arm-linux-musleabihf/libopentui.so" | grep -E 'Tag_CPU_arch|Tag_FP_arch|Tag_Advanced_SIMD'
+          if readelf -A "$TAG_SRC/packages/native/lib/arm-linux-musleabihf/libopentui.so" | grep -qE 'VFPv4|NEON'; then
+            echo "::error::OpenTUI library needs VFPv4 or NEON"
             exit 1
           fi
 
-          git push --force-with-lease origin "HEAD:$PATCH_BRANCH"
+      - name: Package OpenTUI ARMv7 release
+        if: env.BUILD_RELEASE == 'true'
+        id: package
+        run: |
+          set -euo pipefail
+          name="opentui-native-$TAG-linux-armv7-musl"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage/licenses"
+          cp "$TAG_SRC/packages/native/lib/arm-linux-musleabihf"/{opentui.h,libopentui.a,libopentui.so} "$stage/"
+          cp "$TAG_SRC/LICENSE" "$stage/licenses/LICENSE"
+          cp -r "$TAG_SRC/packages/native/THIRD_PARTY_LICENSES/." "$stage/licenses/"
+          (cd "$stage" && zip -qr "$RUNNER_TEMP/$name.zip" .)
+          (cd "$RUNNER_TEMP" && sha256sum "$name.zip" > "$name.zip.sha256")
+          echo "zip=$RUNNER_TEMP/$name.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Publish OpenTUI ARMv7 release
+        if: env.BUILD_RELEASE == 'true'
+        env:
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          set -euo pipefail
+          release="$TAG-armv7"
+          gh release delete "$release" --yes --cleanup-tag 2>/dev/null || true
+          commit=$(git -C "$TAG_SRC" rev-parse HEAD)
+          git tag -f "$release" "$commit"
+          git push -f origin "refs/tags/$release"
+          gh release create "$release" "$ZIP" "$ZIP.sha256" \
+            --target "$commit" \
+            --title "OpenTUI $TAG for armv7" \
+            --notes "OpenTUI native library $TAG built for \\`arm-linux-musleabihf\\` (ARMv7-A, VFPv3-D16, no NEON) with the patches on \\`$PATCH_BRANCH\\`. Contains \\`opentui.h\\`, \\`libopentui.a\\` and \\`libopentui.so\\`. Not an official release."
