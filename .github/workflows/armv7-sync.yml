@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: armv7
           fetch-depth: 0
@@ -117,7 +117,7 @@ jobs:
           version=$(sed -n 's/.*minimum_zig_version = "\([^"]*\)".*/\1/p' "$TAG_SRC/packages/native/build.zig.zon")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: mlugg/setup-zig@v2
+      - uses: step-security/setup-zig@v2
         if: env.BUILD_RELEASE == 'true'
         with:
           version: ${{ steps.zig.outputs.version }}
